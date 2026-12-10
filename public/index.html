@@ -107,11 +107,14 @@
       grid-row: 1 / -1;
     }
     
-    /* Shown in place of the video when a participant's camera is off. */
+    /* Shown in place of the video when a participant's camera is off.
+       Visibility is driven by the tile's .camera-off class: a Tailwind
+       .hidden utility would lose to this rule because this stylesheet
+       loads after Tailwind's. */
     .video-off-avatar {
       position: absolute;
       inset: 0;
-      display: flex;
+      display: none;
       align-items: center;
       justify-content: center;
       background: #111827;
@@ -120,15 +123,26 @@
       font-weight: 600;
       user-select: none;
     }
+    
+    .video-item.camera-off .video-off-avatar {
+      display: flex;
+    }
+
+    .video-off-avatar img {
+      width: 96px;
+      height: 96px;
+      border-radius: 9999px;
+      object-fit: cover;
+    }
   </style>
 </head>
 <body class="bg-gray-900 text-white">
   <!-- Header -->
-  <header class="bg-gray-800 p-4 shadow-md flex justify-between items-center">
+  <header class="bg-gray-800 p-4 shadow-md flex flex-wrap justify-between items-center gap-2">
     <h1 class="text-2xl font-bold flex items-center">
       <i class="fas fa-users mr-2 text-blue-400"></i> Family Video Call
     </h1>
-    <div class="flex items-center gap-4">
+    <div class="flex flex-wrap items-center gap-2 sm:gap-4">
       <div id="layoutControls" class="hidden">
         <button id="gridLayoutBtn" class="bg-gray-700 hover:bg-gray-600 p-2 rounded-lg" title="Grid Layout">
           <i class="fas fa-th"></i>
@@ -142,7 +156,17 @@
       </div>
       <div id="connectionStatus" class="flex items-center">
         <span class="h-3 w-3 rounded-full status-disconnected mr-2"></span>
-        <span>Disconnected</span>
+        <span class="hidden sm:inline">Disconnected</span>
+      </div>
+      <!-- Google Identity Services renders its button into #gsiButton -->
+      <div id="gsiButton" class="flex items-center min-h-[40px]"></div>
+      <div id="userChip" class="hidden items-center gap-2 bg-gray-700 rounded-full pl-1 pr-2 py-1">
+        <img id="userAvatar" alt="" referrerpolicy="no-referrer"
+             class="w-8 h-8 rounded-full object-cover bg-gray-600 hidden">
+        <span id="userName" class="text-sm font-medium max-w-[10rem] truncate"></span>
+        <button id="signOutBtn" class="text-gray-300 hover:text-white p-1" title="Sign out">
+          <i class="fas fa-sign-out-alt"></i>
+        </button>
       </div>
     </div>
   </header>
@@ -153,14 +177,37 @@
     <div class="lg:w-3/4">
       <div class="bg-gray-800 p-4 rounded-lg shadow-lg mb-4">
         <div class="flex flex-col md:flex-row gap-4">
-          <input id="roomName" placeholder="Room name" value="family-room"
-                 class="flex-1 p-3 bg-gray-700 border border-gray-600 rounded-lg">
-          <input id="displayName" placeholder="Your name" value="User"
-                 class="flex-1 p-3 bg-gray-700 border border-gray-600 rounded-lg">
-          <button id="joinBtn" class="bg-blue-600 hover:bg-blue-700 text-white p-3 rounded-lg">
+          <div class="flex flex-1">
+            <input id="roomName" placeholder="Meeting ID"
+                   class="flex-1 p-3 bg-gray-700 border border-gray-600 rounded-l-lg min-w-0 disabled:opacity-50">
+            <button id="newMeetingBtn" class="bg-gray-600 hover:bg-gray-500 text-white p-3 rounded-r-lg whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed"
+                    title="Create a new meeting and get a link to share">
+              <i class="fas fa-plus mr-1"></i> New meeting
+            </button>
+          </div>
+          <button id="joinBtn" class="bg-blue-600 hover:bg-blue-700 text-white p-3 rounded-lg whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed">
             <i class="fas fa-video mr-2"></i> Join
           </button>
         </div>
+
+        <!-- Shareable meeting link, shown after creating or joining a meeting -->
+        <div id="shareBox" class="mt-4 hidden">
+          <label for="shareLink" class="text-sm text-gray-400">Share this link to invite people to the meeting</label>
+          <div class="flex mt-1">
+            <input id="shareLink" readonly
+                   class="flex-1 p-2 bg-gray-700 border border-gray-600 rounded-l-lg text-sm min-w-0">
+            <button id="copyLinkBtn" class="bg-blue-600 hover:bg-blue-700 text-white px-3 rounded-r-lg text-sm whitespace-nowrap"
+                    title="Copy meeting link">
+              <i class="fas fa-copy mr-1"></i> Copy
+            </button>
+          </div>
+        </div>
+
+        <div id="authNotice" class="mt-3 text-sm text-yellow-300 hidden">
+          <i class="fas fa-lock mr-1"></i>
+          <span id="authNoticeText">Sign in with Google to join a meeting.</span>
+        </div>
+
         <div class="mt-4 flex gap-2 flex-wrap">
           <button id="toggleVideoBtn" class="bg-gray-700 p-2 rounded-lg" disabled>
             <i class="fas fa-video mr-1"></i> Video
@@ -209,8 +256,17 @@
 // ============================================================
 const BACKEND_URL = 'https://videocalling-kyxa.onrender.com';
 
+// Signed-in session, restored from localStorage below. Declared before
+// the socket so the `auth` callback can always read it.
+let session = null; // { token, user: { name, email, picture } }
+
+// The socket only connects once there is a signed-in session: the server
+// rejects handshakes without a valid session token. `auth` is a function
+// so a reconnect after sign-in always presents the current token.
 const socket = io(BACKEND_URL, {
-  transports: ['websocket', 'polling'] // try websocket first, fall back to polling
+  autoConnect: false,
+  transports: ['websocket', 'polling'], // try websocket first, fall back to polling
+  auth: (cb) => cb({ token: session ? session.token : '' })
 });
 
 // ICE server configuration.
@@ -265,8 +321,18 @@ async function loadIceServers() {
 // DOM Elements
 const videoGrid = document.getElementById('videoGrid');
 const roomNameInput = document.getElementById('roomName');
-const displayNameInput = document.getElementById('displayName');
 const joinBtn = document.getElementById('joinBtn');
+const newMeetingBtn = document.getElementById('newMeetingBtn');
+const shareBox = document.getElementById('shareBox');
+const shareLink = document.getElementById('shareLink');
+const copyLinkBtn = document.getElementById('copyLinkBtn');
+const authNotice = document.getElementById('authNotice');
+const authNoticeText = document.getElementById('authNoticeText');
+const gsiButton = document.getElementById('gsiButton');
+const userChip = document.getElementById('userChip');
+const userAvatar = document.getElementById('userAvatar');
+const userName = document.getElementById('userName');
+const signOutBtn = document.getElementById('signOutBtn');
 const toggleVideoBtn = document.getElementById('toggleVideoBtn');
 const toggleAudioBtn = document.getElementById('toggleAudioBtn');
 const leaveBtn = document.getElementById('leaveBtn');
@@ -292,7 +358,159 @@ let activeSpeaker = null;
 let currentLayout = 'grid'; // 'grid', 'focus', 'sidebar'
 const audioLevels = {}; // Track audio levels for each user
 const mediaStates = {}; // userId -> { video, audio } as reported by participants
+const userPictures = {}; // userId -> Google profile picture URL
 let socketWasDisconnected = false;
+
+// ============================================================
+// Google sign-in
+// The browser gets a Google ID token via Google Identity Services, we
+// trade it for a 12h session token from the backend, and every socket
+// connection presents that token. Names and avatars always come from
+// the verified Google account - there is no anonymous join path.
+// ============================================================
+const SESSION_KEY = 'fvc_session_v1';
+const ROOM_NAME_RE = /^[A-Za-z0-9_-]{4,64}$/;
+let googleClientId = null;
+let configLoaded = false;
+
+function loadStoredSession() {
+  try {
+    const raw = localStorage.getItem(SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (parsed && parsed.token && parsed.user && parsed.user.name) return parsed;
+  } catch (e) {}
+  return null;
+}
+
+function clearSession() {
+  session = null;
+  try { localStorage.removeItem(SESSION_KEY); } catch (e) {}
+  myDisplayName = 'User';
+}
+
+function updateAuthUI() {
+  const signedIn = !!(session && session.user);
+  gsiButton.classList.toggle('hidden', signedIn);
+  userChip.classList.toggle('hidden', !signedIn);
+  userChip.classList.toggle('flex', signedIn);
+
+  if (signedIn) {
+    myDisplayName = session.user.name;
+    userName.textContent = session.user.name;
+    userAvatar.src = session.user.picture || '';
+    userAvatar.classList.toggle('hidden', !session.user.picture);
+    authNotice.classList.add('hidden');
+  }
+}
+
+function connectSocket() {
+  if (!session) return;
+  socket.auth = { token: session.token };
+  if (!socket.connected) socket.connect();
+}
+
+function loadGoogleScript() {
+  return new Promise((resolve, reject) => {
+    if (window.google && window.google.accounts && window.google.accounts.id) {
+      resolve();
+      return;
+    }
+    const script = document.createElement('script');
+    script.src = 'https://accounts.google.com/gsi/client';
+    script.async = true;
+    script.defer = true;
+    script.onload = () => resolve();
+    script.onerror = () => reject(new Error('Google sign-in script failed to load'));
+    document.head.appendChild(script);
+  });
+}
+
+async function renderSignIn() {
+  if (session) return;
+  gsiButton.innerHTML = '';
+  gsiButton.classList.remove('hidden');
+
+  if (!googleClientId) {
+    if (!configLoaded) {
+      // The fetch failed, usually because a free Render instance is still
+      // waking up. Offer a retry instead of claiming sign-in is disabled.
+      gsiButton.innerHTML =
+        '<button id="retryConfigBtn" class="text-xs bg-gray-700 hover:bg-gray-600 px-3 py-2 rounded-lg">' +
+        'Server is waking up - retry</button>';
+      document.getElementById('retryConfigBtn').addEventListener('click', async () => {
+        gsiButton.textContent = 'Connecting...';
+        await loadConfig();
+        renderSignIn();
+      });
+      return;
+    }
+    gsiButton.innerHTML =
+      '<span class="text-xs text-yellow-300 max-w-[14rem] text-right">Google sign-in is not configured on the server yet.</span>';
+    return;
+  }
+
+  try {
+    await loadGoogleScript();
+    google.accounts.id.initialize({
+      client_id: googleClientId,
+      callback: handleGoogleCredential,
+      auto_select: false
+    });
+    google.accounts.id.renderButton(gsiButton, {
+      theme: 'filled_black',
+      size: 'large',
+      shape: 'pill',
+      text: 'signin_with',
+      logo_alignment: 'left'
+    });
+  } catch (err) {
+    console.error('Google sign-in unavailable:', err.message);
+    gsiButton.innerHTML =
+      '<span class="text-xs text-yellow-300 max-w-[14rem] text-right">Google sign-in is unavailable right now.</span>';
+  }
+}
+
+async function handleGoogleCredential(response) {
+  if (!response || !response.credential) return;
+
+  try {
+    const res = await fetch(`${BACKEND_URL}/auth/google`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ credential: response.credential })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.token) {
+      throw new Error(data.error || `Sign-in failed (${res.status})`);
+    }
+
+    session = { token: data.token, user: data.user };
+    try { localStorage.setItem(SESSION_KEY, JSON.stringify(session)); } catch (e) {}
+    updateAuthUI();
+    connectSocket();
+  } catch (err) {
+    console.error('Google sign-in failed:', err.message);
+    alert('Could not sign in: ' + err.message);
+  }
+}
+
+async function loadConfig() {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 4000);
+  try {
+    const res = await fetch(`${BACKEND_URL}/config`, { signal: controller.signal });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    googleClientId = data && data.googleClientId ? data.googleClientId : null;
+    configLoaded = true;
+  } catch (err) {
+    console.warn('Could not load server config:', err.message);
+  } finally {
+    clearTimeout(timer);
+    updateAuthUI();
+  }
+}
 
 // Update connection status
 function updateConnectionStatus(status) {
@@ -324,6 +542,7 @@ function resetPeerState() {
 
   Object.keys(userDisplayNames).forEach((key) => delete userDisplayNames[key]);
   Object.keys(mediaStates).forEach((key) => delete mediaStates[key]);
+  Object.keys(userPictures).forEach((key) => delete userPictures[key]);
 
   videoGrid.querySelectorAll('.video-item.remote-video').forEach((el) => el.remove());
 
@@ -338,9 +557,9 @@ function rejoinRoom() {
   console.log(`🔄 Reconnected - rejoining room ${currentRoom}`);
   updateConnectionStatus('connecting');
   resetPeerState();
-  myDisplayName = myDisplayName || displayNameInput.value.trim() || 'User';
+  myDisplayName = (session && session.user && session.user.name) || myDisplayName || 'User';
   userDisplayNames[socket.id] = myDisplayName;
-  socket.emit('join-room', currentRoom, myDisplayName);
+  socket.emit('join-room', currentRoom);
 }
 
 socket.on('disconnect', (reason) => {
@@ -361,6 +580,26 @@ socket.io.on('reconnect_failed', () => {
   if (currentRoom) updateConnectionStatus('disconnected');
 });
 
+// The server rejects handshakes that don't carry a valid session token
+// (expired after 12h, or signed with a different SESSION_SECRET).
+socket.on('connect_error', (err) => {
+  console.warn('🔌 Socket connection failed:', err.message);
+  updateConnectionStatus('disconnected');
+  if (err.message === 'unauthorized') {
+    if (currentRoom) endCall();
+    socket.disconnect();
+    clearSession();
+    updateAuthUI();
+    renderSignIn();
+    showAuthNotice('Your sign-in expired. Please sign in with Google again.');
+  }
+});
+
+socket.on('error', (data) => {
+  console.warn('Server error:', data);
+  if (data && data.message) alert(data.message);
+});
+
 // Initialize media
 async function initMedia() {
   try {
@@ -372,10 +611,11 @@ async function initMedia() {
       audio: true 
     });
     
-    myDisplayName = displayNameInput.value.trim() || `User${Math.random().toString(36).substr(2, 5)}`;
+    myDisplayName = (session && session.user && session.user.name) || 'User';
     userDisplayNames[socket.id] = myDisplayName;
     
-    addVideoStream(myStream, myDisplayName, 'local', socket.id);
+    addVideoStream(myStream, myDisplayName, 'local', socket.id,
+                   session && session.user ? session.user.picture : '');
     
     // Enable controls
     [toggleVideoBtn, toggleAudioBtn, leaveBtn, chatInput, sendBtn].forEach(b => b.disabled = false);
@@ -401,12 +641,11 @@ function updateTileMediaState(idKey, videoOn, audioOn) {
   if (!tile) return;
 
   const videoEl = tile.querySelector('video');
-  const avatar = tile.querySelector('.video-off-avatar');
   const videoDot = tile.querySelector('.status-video');
   const audioDot = tile.querySelector('.status-audio');
 
   if (videoEl) videoEl.style.visibility = videoOn ? 'visible' : 'hidden';
-  if (avatar) avatar.classList.toggle('hidden', !!videoOn);
+  tile.classList.toggle('camera-off', !videoOn);
 
   if (videoDot) {
     videoDot.classList.toggle('bg-green-500', !!videoOn);
@@ -428,8 +667,28 @@ function broadcastMediaState() {
   });
 }
 
+// Fill the camera-off placeholder with the participant's Google photo,
+// falling back to the first letter of their name if the image fails.
+function setAvatarContent(el, name, picture) {
+  el.textContent = '';
+  const initial = (name || '?').trim().charAt(0).toUpperCase() || '?';
+  if (picture) {
+    const img = document.createElement('img');
+    img.src = picture;
+    img.alt = '';
+    img.referrerPolicy = 'no-referrer';
+    img.onerror = () => {
+      img.remove();
+      el.textContent = initial;
+    };
+    el.appendChild(img);
+  } else {
+    el.textContent = initial;
+  }
+}
+
 // Add video stream to grid
-function addVideoStream(stream, userName, type, userId) {
+function addVideoStream(stream, userName, type, userId, picture) {
   const idKey = type === 'local' ? 'local' : userId;
   
   // Remove existing video if any
@@ -466,10 +725,10 @@ function addVideoStream(stream, userName, type, userId) {
   label.className = 'absolute bottom-2 left-2 bg-black bg-opacity-70 text-white px-2 py-1 rounded text-sm';
   label.textContent = userName + (type === 'local' ? ' (You)' : '');
   
-  // Camera-off placeholder (hidden unless the participant's video is off)
+  // Camera-off placeholder (shown via the tile's .camera-off class)
   const avatar = document.createElement('div');
-  avatar.className = 'video-off-avatar hidden';
-  avatar.textContent = (userName || '?').trim().charAt(0).toUpperCase() || '?';
+  avatar.className = 'video-off-avatar';
+  setAvatarContent(avatar, userName, picture);
 
   // Status dots: first = video, second = audio
   const status = document.createElement('div');
@@ -738,7 +997,7 @@ function createPeerConnection(userId) {
       }
 
       const displayName = userDisplayNames[userId] || `User ${userId.substring(0, 6)}`;
-      addVideoStream(remoteStream, displayName, 'remote', userId);
+      addVideoStream(remoteStream, displayName, 'remote', userId, userPictures[userId] || '');
     }
   };
 
@@ -807,37 +1066,122 @@ async function createAndSendOffer(userId) {
   }
 }
 
+// ============================================================
+// Meeting links
+// A meeting is just a room ID that lives in the URL (?room=...), so the
+// same link can be shared in any chat app. IDs are random, URL-safe,
+// and validated again by the server on join.
+// ============================================================
+function generateMeetingId() {
+  const bytes = crypto.getRandomValues(new Uint8Array(8));
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function meetingUrl(room) {
+  return `${location.origin}${location.pathname}?room=${encodeURIComponent(room)}`;
+}
+
+function setMeetingInUrl(room) {
+  try {
+    history.replaceState(null, '', `${location.pathname}?room=${encodeURIComponent(room)}`);
+  } catch (e) {}
+}
+
+function showShareBox(room) {
+  shareLink.value = meetingUrl(room);
+  shareBox.classList.remove('hidden');
+  copyLinkBtn.innerHTML = '<i class="fas fa-copy mr-1"></i> Copy';
+}
+
+function showAuthNotice(text) {
+  authNoticeText.textContent = text;
+  authNotice.classList.remove('hidden');
+}
+
+function applyRoomFromUrl() {
+  const room = new URLSearchParams(location.search).get('room');
+  if (!room) return;
+  if (ROOM_NAME_RE.test(room)) {
+    roomNameInput.value = room.toLowerCase();
+    showShareBox(room.toLowerCase());
+    if (!session) {
+      showAuthNotice('You were invited to a meeting. Sign in with Google, then click Join.');
+    }
+  } else {
+    console.warn('Ignoring invalid meeting ID in the URL:', room);
+  }
+}
+
+newMeetingBtn.addEventListener('click', () => {
+  const meetingId = generateMeetingId();
+  roomNameInput.value = meetingId;
+  setMeetingInUrl(meetingId);
+  showShareBox(meetingId);
+});
+
+roomNameInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !roomNameInput.disabled) joinBtn.click();
+});
+
+copyLinkBtn.addEventListener('click', async () => {
+  const link = shareLink.value;
+  try {
+    await navigator.clipboard.writeText(link);
+  } catch (e) {
+    // Clipboard API needs HTTPS/permission; fall back to selecting the field
+    shareLink.select();
+    try { document.execCommand('copy'); } catch (err) {}
+  }
+  copyLinkBtn.innerHTML = '<i class="fas fa-check mr-1"></i> Copied';
+  setTimeout(() => {
+    copyLinkBtn.innerHTML = '<i class="fas fa-copy mr-1"></i> Copy';
+  }, 2000);
+});
+
 // Join room
 joinBtn.addEventListener('click', async () => {
-  const room = roomNameInput.value.trim().toLowerCase();
-  if (!room) {
-    alert('Please enter a room name');
+  if (!session) {
+    showAuthNotice('Sign in with Google to join a meeting.');
     return;
   }
-  
+
+  const room = roomNameInput.value.trim().toLowerCase();
+  if (!ROOM_NAME_RE.test(room)) {
+    alert('Meeting IDs are 4-64 characters: letters, numbers, hyphens or underscores.');
+    return;
+  }
+
+  // Make sure the socket is attempting to connect (a sign-in may have
+  // just happened). Emits are buffered until the connection is ready.
+  connectSocket();
+
   // Grab media and the ICE config together so the join isn't delayed
   // by two sequential round trips.
   const [mediaReady] = await Promise.all([initMedia(), loadIceServers()]);
   if (!mediaReady) return;
-  
+
   currentRoom = room;
   updateConnectionStatus('connecting');
-  socket.emit('join-room', room, myDisplayName);
-  
+  socket.emit('join-room', room);
+  setMeetingInUrl(room);
+  showShareBox(room);
+  authNotice.classList.add('hidden');
+
   joinBtn.disabled = true;
   roomNameInput.disabled = true;
-  displayNameInput.disabled = true;
+  newMeetingBtn.disabled = true;
 });
 
-// Leave call
-leaveBtn.addEventListener('click', () => {
+// Leave the call without disconnecting the socket, so the signed-in
+// session stays usable for joining another meeting.
+function endCall() {
   if (currentRoom) {
     socket.emit('leave-room', currentRoom);
   }
-  
+
   // Close peer connections, stop audio analysers and drop remote tiles
   resetPeerState();
-  
+
   // Stop local stream. Reset the toggles too: getUserMedia always starts
   // with both tracks enabled, so stale false flags would lie after rejoin.
   if (myStream) {
@@ -847,7 +1191,7 @@ leaveBtn.addEventListener('click', () => {
   isVideoOn = true;
   isAudioOn = true;
   socketWasDisconnected = false;
-  
+
   // Reset UI
   videoGrid.innerHTML = `
     <div class="text-center text-gray-500 py-8 col-span-2">
@@ -855,9 +1199,9 @@ leaveBtn.addEventListener('click', () => {
       <p>Join a room to start video calling</p>
     </div>
   `;
-  
+
   chatMessages.innerHTML = '<div class="text-center text-gray-400 py-4">No messages yet.</div>';
-  
+
   // Disable controls
   [toggleVideoBtn, toggleAudioBtn, leaveBtn, chatInput, sendBtn].forEach(b => {
     b.disabled = true;
@@ -866,17 +1210,29 @@ leaveBtn.addEventListener('click', () => {
       b.classList.add('bg-gray-700');
     }
   });
-  
+
   // Hide layout controls
   layoutControls.classList.add('hidden');
-  
+
   // Enable join controls
   joinBtn.disabled = false;
   roomNameInput.disabled = false;
-  displayNameInput.disabled = false;
-  
+  newMeetingBtn.disabled = false;
+  shareBox.classList.add('hidden');
+
   updateConnectionStatus('disconnected');
   currentRoom = null;
+}
+
+leaveBtn.addEventListener('click', endCall);
+
+signOutBtn.addEventListener('click', () => {
+  if (currentRoom) endCall();
+  socket.disconnect();
+  clearSession();
+  updateAuthUI();
+  renderSignIn();
+  showAuthNotice('Sign in with Google to join a meeting.');
 });
 
 // Socket event handlers
@@ -892,6 +1248,7 @@ socket.on('room-joined', ({ users, room }) => {
     users.forEach(user => {
       if (user.id !== socket.id) {
         userDisplayNames[user.id] = user.displayName;
+        userPictures[user.id] = user.picture || '';
         mediaStates[user.id] = {
           video: user.video !== false,
           audio: user.audio !== false
@@ -910,6 +1267,7 @@ socket.on('room-joined', ({ users, room }) => {
 socket.on('user-connected', (userData) => {
   console.log('👋 New user joined:', userData);
   userDisplayNames[userData.id] = userData.displayName;
+  userPictures[userData.id] = userData.picture || '';
   mediaStates[userData.id] = {
     video: userData.video !== false,
     audio: userData.audio !== false
@@ -1000,6 +1358,7 @@ socket.on('user-disconnected', (userId) => {
   removeVideoStream(userId);
   delete userDisplayNames[userId];
   delete mediaStates[userId];
+  delete userPictures[userId];
   if (audioLevels[userId]) {
     audioLevels[userId].active = false;
     audioLevels[userId].audioContext.close().catch(() => {});
@@ -1021,8 +1380,7 @@ function sendMessage() {
   addChatMessage(myDisplayName, message, 'outgoing');
   socket.emit('chat-message', {
     room: currentRoom,
-    message: message,
-    userName: myDisplayName
+    message: message
   });
   
   chatInput.value = '';
@@ -1111,6 +1469,30 @@ toggleAudioBtn.addEventListener('click', () => {
 
 // Initialize layout buttons
 updateLayoutButtons();
+
+// Boot: restore any saved session, read a shared ?room= link, then show
+// either the Google button or the signed-in user chip.
+(async function initAuth() {
+  session = loadStoredSession();
+  updateAuthUI();
+  applyRoomFromUrl();
+  await loadConfig();
+  if (session) {
+    connectSocket();
+    return;
+  }
+  await renderSignIn();
+
+  // Free Render instances sleep when idle; retry once after the wake-up
+  // period instead of making the visitor reload the page.
+  if (!configLoaded) {
+    setTimeout(async () => {
+      if (session || configLoaded) return;
+      await loadConfig();
+      if (!session) renderSignIn();
+    }, 8000);
+  }
+})();
 
 // Debug info
 setInterval(() => {

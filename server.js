@@ -2,6 +2,9 @@ const express = require('express');
 const app = express();
 const http = require('http');
 const server = http.createServer(app);
+const crypto = require('crypto');
+const jwt = require('jsonwebtoken');
+const { OAuth2Client } = require('google-auth-library');
 const { Server } = require('socket.io');
 
 // ============================================================
@@ -18,6 +21,55 @@ const ALLOWED_ORIGINS = (process.env.CLIENT_ORIGINS || 'https://videocalling-7u4
 const io = new Server(server, {
   cors: { origin: ALLOWED_ORIGINS, methods: ["GET", "POST"] }
 });
+
+// ============================================================
+// Google sign-in
+// Browsers obtain an ID token from Google Identity Services and POST
+// it to /auth/google. We verify it with Google, then issue our own
+// short-lived session JWT that the Socket.IO handshake must present.
+//   GOOGLE_CLIENT_ID  OAuth Web client ID from Google Cloud Console
+//   SESSION_SECRET    signs session tokens; set a long random value
+// ============================================================
+const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || '';
+const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+const SESSION_TTL = '12h';
+
+if (!process.env.SESSION_SECRET) {
+  console.warn('⚠️ SESSION_SECRET not set - sessions reset on every restart');
+}
+if (!GOOGLE_CLIENT_ID) {
+  console.warn('⚠️ GOOGLE_CLIENT_ID not set - Google sign-in is disabled');
+}
+
+const googleClient = GOOGLE_CLIENT_ID ? new OAuth2Client(GOOGLE_CLIENT_ID) : null;
+
+// CORS for the plain HTTP endpoints (Socket.IO has its own config).
+function applyCors(req, res) {
+  const origin = req.headers.origin;
+  if (origin && ALLOWED_ORIGINS.includes(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+  }
+}
+
+function verifySession(socket) {
+  const token = socket.handshake.auth && socket.handshake.auth.token;
+  if (!token) throw new Error('unauthorized');
+  const payload = jwt.verify(token, SESSION_SECRET);
+  if (!payload || !payload.email) throw new Error('unauthorized');
+  return payload;
+}
+
+io.use((socket, next) => {
+  try {
+    socket.data.user = verifySession(socket);
+    next();
+  } catch (err) {
+    next(new Error('unauthorized'));
+  }
+});
+
+app.use(express.json({ limit: '10kb' }));
 
 // ICE servers handed to the browser before it joins a call. STUN alone
 // cannot connect peers behind symmetric NAT / mobile-carrier CGNAT, so a
@@ -57,12 +109,66 @@ app.get('/', (req, res) => res.sendFile(__dirname + '/public/index.html'));
 app.get('/health', (req, res) => res.status(200).json({ status: 'OK' }));
 
 app.get('/ice-servers', (req, res) => {
-  const origin = req.headers.origin;
-  if (origin && ALLOWED_ORIGINS.includes(origin)) {
-    res.setHeader('Access-Control-Allow-Origin', origin);
-    res.setHeader('Vary', 'Origin');
-  }
+  applyCors(req, res);
   res.status(200).json({ iceServers: ICE_SERVERS });
+});
+
+app.get('/config', (req, res) => {
+  applyCors(req, res);
+  res.status(200).json({ googleClientId: GOOGLE_CLIENT_ID || null });
+});
+
+app.options('/config', (req, res) => {
+  applyCors(req, res);
+  res.sendStatus(204);
+});
+
+app.options('/ice-servers', (req, res) => {
+  applyCors(req, res);
+  res.sendStatus(204);
+});
+
+app.options('/auth/google', (req, res) => {
+  applyCors(req, res);
+  res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  res.sendStatus(204);
+});
+
+// Exchange a Google ID token for our own session token.
+app.post('/auth/google', async (req, res) => {
+  applyCors(req, res);
+  if (!googleClient) {
+    return res.status(503).json({ error: 'Google sign-in is not configured' });
+  }
+
+  const credential = req.body && req.body.credential;
+  if (typeof credential !== 'string' || !credential) {
+    return res.status(400).json({ error: 'Missing Google credential' });
+  }
+
+  try {
+    const ticket = await googleClient.verifyIdToken({
+      idToken: credential,
+      audience: GOOGLE_CLIENT_ID
+    });
+    const payload = ticket.getPayload();
+    if (!payload || !payload.email_verified) {
+      return res.status(401).json({ error: 'Google account email is not verified' });
+    }
+
+    const user = {
+      sub: payload.sub,
+      email: payload.email,
+      name: (payload.name || payload.email || 'User').slice(0, 60),
+      picture: payload.picture || ''
+    };
+    const token = jwt.sign(user, SESSION_SECRET, { expiresIn: SESSION_TTL });
+    res.status(200).json({ token, user });
+  } catch (err) {
+    console.error('❌ Google token verification failed:', err.message);
+    res.status(401).json({ error: 'Invalid Google credential' });
+  }
 });
 
 const rooms = new Map();
@@ -84,10 +190,22 @@ function removeUserFromRoom(socket, roomName) {
   }
 }
 
+// Room names come from the URL (?room=...), so restrict them to a
+// predictable, shareable character set instead of trusting arbitrary input.
+const ROOM_NAME_RE = /^[A-Za-z0-9_-]{4,64}$/;
+
 io.on('connection', (socket) => {
   console.log('✅ User connected:', socket.id);
-  socket.on('join-room', (roomName, displayName) => {
+  socket.on('join-room', (roomName) => {
     try {
+      // Identity comes exclusively from the verified Google session token
+      // attached to the handshake. Anything the client sends is ignored.
+      const account = socket.data.user;
+      const displayName = (account.name || account.email || 'User').slice(0, 60);
+      if (typeof roomName !== 'string' || !ROOM_NAME_RE.test(roomName)) {
+        socket.emit('error', { message: 'Invalid meeting link' });
+        return;
+      }
       console.log(`🎯 ${socket.id} joining room ${roomName} as ${displayName}`);
       // Leave previous rooms
       for (const r of socket.rooms) {
@@ -102,7 +220,9 @@ io.on('connection', (socket) => {
       // be told who already joined muted or with the camera off.
       const user = {
         id: socket.id,
-        displayName: displayName || `User${socket.id.substring(0, 6)}`,
+        displayName,
+        email: account.email,
+        picture: account.picture || '',
         joinedAt: Date.now(),
         video: true,
         audio: true
@@ -121,6 +241,7 @@ io.on('connection', (socket) => {
       socket.to(roomName).emit('user-connected', {
         id: user.id,
         displayName: user.displayName,
+        picture: user.picture,
         video: user.video,
         audio: user.audio
       });
@@ -166,10 +287,15 @@ io.on('connection', (socket) => {
     });
   });
   socket.on('chat-message', (data) => {
+    if (!data || !data.room || !socket.rooms.has(data.room)) return;
+    const room = rooms.get(data.room);
+    const user = room && room.get(socket.id);
+    if (!user) return;
+    if (typeof data.message !== 'string' || !data.message.trim()) return;
     socket.to(data.room).emit('chat-message', {
-      message: data.message,
+      message: data.message.slice(0, 2000),
       userId: socket.id,
-      userName: data.userName
+      userName: user.displayName
     });
   });
   socket.on('user-media-update', (data) => {
