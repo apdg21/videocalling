@@ -1,0 +1,1129 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Family Video Call - Enhanced Layout</title>
+  <!-- Vendored assets (rebuilt with: npm run build:css) -->
+  <link rel="stylesheet" href="assets/tailwind.css">
+  <link rel="stylesheet" href="assets/fontawesome/css/all.min.css">
+  <script src="assets/socket.io.min.js"></script>
+  <style>
+    .video-container { aspect-ratio: 16/9; }
+    .pulse-connecting { animation: pulse 2s infinite; }
+    @keyframes pulse { 0%{opacity:1;} 50%{opacity:.5;} 100%{opacity:1;} }
+    .status-connected { background-color:#10B981 !important; }
+    .status-connecting { background-color:#F59E0B !important; }
+    .status-disconnected { background-color:#EF4444 !important; }
+    video {
+      background: #000;
+      transform: scaleX(-1); /* Mirror effect for front camera */
+    }
+    .remote-video {
+      transform: scaleX(1); /* Don't mirror remote videos */
+    }
+    
+    /* Enhanced video grid styles */
+    #videoGrid {
+      display: grid;
+      gap: 12px;
+      transition: all 0.3s ease;
+    }
+    
+    .video-item {
+      position: relative;
+      border-radius: 8px;
+      overflow: hidden;
+      transition: all 0.3s ease;
+      box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1), 0 2px 4px -1px rgba(0, 0, 0, 0.06);
+    }
+    
+    .video-item.active-speaker {
+      box-shadow: 0 0 0 2px #3b82f6, 0 10px 15px -3px rgba(0, 0, 0, 0.1), 0 4px 6px -2px rgba(0, 0, 0, 0.05);
+    }
+    
+    .video-item .audio-level {
+      position: absolute;
+      bottom: 0;
+      left: 0;
+      height: 3px;
+      background-color: #3b82f6;
+      width: 0%;
+      transition: width 0.1s ease;
+    }
+    
+    .video-item .speaking-indicator {
+      position: absolute;
+      top: 8px;
+      left: 8px;
+      width: 12px;
+      height: 12px;
+      border-radius: 50%;
+      background-color: #10B981;
+      opacity: 0;
+      transition: opacity 0.3s ease;
+    }
+    
+    .video-item.speaking .speaking-indicator {
+      opacity: 1;
+    }
+    
+    /* Layout modes. All tiles stay flat children of #videoGrid, so
+       switching layouts never leaves orphaned containers behind.
+       Focus/sidebar use auto rows, so 4+ participants no longer
+       overflow a fixed two-row grid. */
+    .layout-grid {
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+    }
+    
+    .layout-grid .video-item {
+      aspect-ratio: 16/9;
+    }
+    
+    .layout-focus,
+    .layout-sidebar {
+      grid-auto-rows: minmax(150px, 1fr);
+      min-height: 420px;
+    }
+    
+    .layout-focus {
+      grid-template-columns: 2fr 1fr;
+    }
+    
+    .layout-sidebar {
+      grid-template-columns: 3fr 1fr;
+    }
+    
+    /* The active speaker (or the first tile) gets the large slot. */
+    .video-item.main-tile {
+      grid-row: span 2;
+      order: -1;
+    }
+    
+    /* A lone participant uses the full area instead of the large slot. */
+    .layout-focus .video-item:only-child,
+    .layout-sidebar .video-item:only-child {
+      grid-column: 1 / -1;
+      grid-row: 1 / -1;
+    }
+    
+    /* Shown in place of the video when a participant's camera is off. */
+    .video-off-avatar {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: #111827;
+      color: #9ca3af;
+      font-size: 2.5rem;
+      font-weight: 600;
+      user-select: none;
+    }
+  </style>
+</head>
+<body class="bg-gray-900 text-white">
+  <!-- Header -->
+  <header class="bg-gray-800 p-4 shadow-md flex justify-between items-center">
+    <h1 class="text-2xl font-bold flex items-center">
+      <i class="fas fa-users mr-2 text-blue-400"></i> Family Video Call
+    </h1>
+    <div class="flex items-center gap-4">
+      <div id="layoutControls" class="hidden">
+        <button id="gridLayoutBtn" class="bg-gray-700 hover:bg-gray-600 p-2 rounded-lg" title="Grid Layout">
+          <i class="fas fa-th"></i>
+        </button>
+        <button id="focusLayoutBtn" class="bg-gray-700 hover:bg-gray-600 p-2 rounded-lg" title="Focus Layout">
+          <i class="fas fa-user"></i>
+        </button>
+        <button id="sidebarLayoutBtn" class="bg-gray-700 hover:bg-gray-600 p-2 rounded-lg" title="Sidebar Layout">
+          <i class="fas fa-columns"></i>
+        </button>
+      </div>
+      <div id="connectionStatus" class="flex items-center">
+        <span class="h-3 w-3 rounded-full status-disconnected mr-2"></span>
+        <span>Disconnected</span>
+      </div>
+    </div>
+  </header>
+
+  <!-- Main -->
+  <main class="container mx-auto p-4 flex flex-col lg:flex-row gap-6">
+    <!-- Video -->
+    <div class="lg:w-3/4">
+      <div class="bg-gray-800 p-4 rounded-lg shadow-lg mb-4">
+        <div class="flex flex-col md:flex-row gap-4">
+          <input id="roomName" placeholder="Room name" value="family-room"
+                 class="flex-1 p-3 bg-gray-700 border border-gray-600 rounded-lg">
+          <input id="displayName" placeholder="Your name" value="User"
+                 class="flex-1 p-3 bg-gray-700 border border-gray-600 rounded-lg">
+          <button id="joinBtn" class="bg-blue-600 hover:bg-blue-700 text-white p-3 rounded-lg">
+            <i class="fas fa-video mr-2"></i> Join
+          </button>
+        </div>
+        <div class="mt-4 flex gap-2 flex-wrap">
+          <button id="toggleVideoBtn" class="bg-gray-700 p-2 rounded-lg" disabled>
+            <i class="fas fa-video mr-1"></i> Video
+          </button>
+          <button id="toggleAudioBtn" class="bg-gray-700 p-2 rounded-lg" disabled>
+            <i class="fas fa-microphone mr-1"></i> Audio
+          </button>
+          <button id="leaveBtn" class="bg-red-600 p-2 rounded-lg" disabled>
+            <i class="fas fa-phone-slash mr-1"></i> Leave
+          </button>
+        </div>
+      </div>
+      <div id="videoGrid" class="layout-grid">
+        <div class="text-center text-gray-500 py-8 col-span-2">
+          <i class="fas fa-video text-4xl mb-4"></i>
+          <p>Join a room to start video calling</p>
+        </div>
+      </div>
+    </div>
+
+    <!-- Chat -->
+    <div class="lg:w-1/4 bg-gray-800 rounded-lg shadow-lg flex flex-col h-[600px]">
+      <div class="p-4 border-b border-gray-700 flex items-center">
+        <i class="fas fa-comments mr-2 text-blue-400"></i><h2>Chat</h2>
+      </div>
+      <div id="chatMessages" class="flex-1 p-4 overflow-y-auto">
+        <div class="text-center text-gray-400 py-4">No messages yet.</div>
+      </div>
+      <div class="p-4 border-t border-gray-700 flex">
+        <input id="chatInput" placeholder="Type..." disabled
+               class="flex-1 p-3 bg-gray-700 border border-gray-600 rounded-l-lg">
+        <button id="sendBtn" disabled
+                class="bg-blue-600 hover:bg-blue-700 text-white p-3 rounded-r-lg">
+          <i class="fas fa-paper-plane"></i>
+        </button>
+      </div>
+    </div>
+  </main>
+
+<script>
+// ============================================================
+// Backend connection - the Socket.IO server now lives on Render,
+// NOT on this Cloudflare Pages origin. We must connect to it
+// explicitly (relative io() only works when frontend + backend
+// share an origin, which is no longer the case).
+// ============================================================
+const BACKEND_URL = 'https://videocalling-kyxa.onrender.com';
+
+const socket = io(BACKEND_URL, {
+  transports: ['websocket', 'polling'] // try websocket first, fall back to polling
+});
+
+// ICE server configuration.
+// STUN servers alone are NOT enough for reliable calls between two
+// different home/mobile networks - if either side is behind a symmetric
+// NAT, CGNAT (common on mobile carriers and some ISPs), or a strict
+// firewall, STUN-only peers will simply fail to find a direct path and
+// the call will silently have no video/audio for that person. This is
+// the single most common cause of "works for some people, not others."
+//
+// The backend's /ice-servers endpoint adds a TURN relay when it has
+// TURN_URLS, TURN_USERNAME and TURN_CREDENTIAL set in its environment
+// (Render dashboard > Environment). We fetch it before joining so no
+// credentials live in this file; if the fetch fails we fall back to
+// STUN-only and calls still work for peers that can connect directly.
+const FALLBACK_ICE_SERVERS = [
+  { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:stun1.l.google.com:19302' },
+  { urls: 'stun:stun2.l.google.com:19302' },
+  { urls: 'stun:stun3.l.google.com:19302' },
+  { urls: 'stun:stun4.l.google.com:19302' }
+];
+
+let iceServers = FALLBACK_ICE_SERVERS;
+let iceServersLoaded = false;
+
+async function loadIceServers() {
+  if (iceServersLoaded) return;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 4000);
+  try {
+    const res = await fetch(`${BACKEND_URL}/ice-servers`, { signal: controller.signal });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+
+    const data = await res.json();
+    if (Array.isArray(data.iceServers) && data.iceServers.length) {
+      iceServers = data.iceServers;
+      const hasTurn = iceServers.some((server) => String(server.urls).includes('turn'));
+      console.log(`❄️ ICE config loaded: ${iceServers.length} entries, TURN ${hasTurn ? 'enabled' : 'NOT configured'}`);
+    }
+    iceServersLoaded = true;
+  } catch (err) {
+    // Leave the flag false so the next join tries again (e.g. the
+    // backend was still cold-starting on the first attempt).
+    console.warn('Could not load ICE config, using STUN-only fallback:', err.message);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// DOM Elements
+const videoGrid = document.getElementById('videoGrid');
+const roomNameInput = document.getElementById('roomName');
+const displayNameInput = document.getElementById('displayName');
+const joinBtn = document.getElementById('joinBtn');
+const toggleVideoBtn = document.getElementById('toggleVideoBtn');
+const toggleAudioBtn = document.getElementById('toggleAudioBtn');
+const leaveBtn = document.getElementById('leaveBtn');
+const chatMessages = document.getElementById('chatMessages');
+const chatInput = document.getElementById('chatInput');
+const sendBtn = document.getElementById('sendBtn');
+const connectionStatus = document.getElementById('connectionStatus');
+const layoutControls = document.getElementById('layoutControls');
+const gridLayoutBtn = document.getElementById('gridLayoutBtn');
+const focusLayoutBtn = document.getElementById('focusLayoutBtn');
+const sidebarLayoutBtn = document.getElementById('sidebarLayoutBtn');
+
+// State variables
+let myStream = null;
+let isVideoOn = true;
+let isAudioOn = true;
+let currentRoom = null;
+let myDisplayName = 'User';
+const peers = {};
+const pendingCandidates = {}; // ICE candidates received before remoteDescription was ready
+const userDisplayNames = {};
+let activeSpeaker = null;
+let currentLayout = 'grid'; // 'grid', 'focus', 'sidebar'
+const audioLevels = {}; // Track audio levels for each user
+const mediaStates = {}; // userId -> { video, audio } as reported by participants
+let socketWasDisconnected = false;
+
+// Update connection status
+function updateConnectionStatus(status) {
+  const indicator = connectionStatus.querySelector('.h-3');
+  const text = connectionStatus.querySelector('span:last-child');
+  indicator.className = 'h-3 w-3 rounded-full mr-2 ' +
+    (status === 'connected' ? 'status-connected' : 
+     status === 'connecting' ? 'status-connecting pulse-connecting' : 'status-disconnected');
+  text.textContent = status.charAt(0).toUpperCase() + status.slice(1);
+}
+
+// Tear down everything tied to the previous socket session, keeping only
+// the local stream/tile. Peer connections and display-name mappings are
+// keyed by socket IDs that no longer exist after a reconnect.
+function resetPeerState() {
+  Object.values(peers).forEach((peer) => {
+    try { peer.close(); } catch (e) {}
+  });
+  Object.keys(peers).forEach((key) => delete peers[key]);
+  Object.keys(pendingCandidates).forEach((key) => delete pendingCandidates[key]);
+
+  Object.keys(audioLevels).forEach((userId) => {
+    try {
+      audioLevels[userId].active = false;
+      audioLevels[userId].audioContext.close();
+    } catch (e) {}
+    delete audioLevels[userId];
+  });
+
+  Object.keys(userDisplayNames).forEach((key) => delete userDisplayNames[key]);
+  Object.keys(mediaStates).forEach((key) => delete mediaStates[key]);
+
+  videoGrid.querySelectorAll('.video-item.remote-video').forEach((el) => el.remove());
+
+  activeSpeaker = null;
+  updateVideoLayout();
+}
+
+// After a socket reconnect (Render sleeping, Wi-Fi drop, tunnel change)
+// the room membership is gone and our socket ID has changed. Rejoin and
+// let the server tell us who is still there; the joiner re-sends offers.
+function rejoinRoom() {
+  console.log(`🔄 Reconnected - rejoining room ${currentRoom}`);
+  updateConnectionStatus('connecting');
+  resetPeerState();
+  myDisplayName = myDisplayName || displayNameInput.value.trim() || 'User';
+  userDisplayNames[socket.id] = myDisplayName;
+  socket.emit('join-room', currentRoom, myDisplayName);
+}
+
+socket.on('disconnect', (reason) => {
+  console.warn('🔌 Socket disconnected:', reason);
+  socketWasDisconnected = true;
+  if (currentRoom) updateConnectionStatus('connecting');
+});
+
+socket.on('connect', () => {
+  // The initial connect happens before joining; only a reconnect while
+  // already in a call needs a rejoin (and it must happen exactly once).
+  if (!currentRoom || !socketWasDisconnected) return;
+  socketWasDisconnected = false;
+  rejoinRoom();
+});
+
+socket.io.on('reconnect_failed', () => {
+  if (currentRoom) updateConnectionStatus('disconnected');
+});
+
+// Initialize media
+async function initMedia() {
+  try {
+    myStream = await navigator.mediaDevices.getUserMedia({ 
+      video: { 
+        width: { ideal: 1280 },
+        height: { ideal: 720 } 
+      }, 
+      audio: true 
+    });
+    
+    myDisplayName = displayNameInput.value.trim() || `User${Math.random().toString(36).substr(2, 5)}`;
+    userDisplayNames[socket.id] = myDisplayName;
+    
+    addVideoStream(myStream, myDisplayName, 'local', socket.id);
+    
+    // Enable controls
+    [toggleVideoBtn, toggleAudioBtn, leaveBtn, chatInput, sendBtn].forEach(b => b.disabled = false);
+    toggleVideoBtn.classList.add('bg-green-600');
+    toggleAudioBtn.classList.add('bg-green-600');
+    
+    // Show layout controls
+    layoutControls.classList.remove('hidden');
+    
+    return true;
+  } catch (err) {
+    console.error('Media error', err);
+    alert('Could not access camera/microphone. Please check permissions.');
+    return false;
+  }
+}
+
+// Reflect a participant's camera/mic state on their tile: status dots,
+// plus a letter avatar covering the video when the camera is off (so a
+// black frame isn't mistaken for a broken connection).
+function updateTileMediaState(idKey, videoOn, audioOn) {
+  const tile = document.getElementById(`video-${idKey}`);
+  if (!tile) return;
+
+  const videoEl = tile.querySelector('video');
+  const avatar = tile.querySelector('.video-off-avatar');
+  const videoDot = tile.querySelector('.status-video');
+  const audioDot = tile.querySelector('.status-audio');
+
+  if (videoEl) videoEl.style.visibility = videoOn ? 'visible' : 'hidden';
+  if (avatar) avatar.classList.toggle('hidden', !!videoOn);
+
+  if (videoDot) {
+    videoDot.classList.toggle('bg-green-500', !!videoOn);
+    videoDot.classList.toggle('bg-red-500', !videoOn);
+  }
+  if (audioDot) {
+    audioDot.classList.toggle('bg-green-500', !!audioOn);
+    audioDot.classList.toggle('bg-red-500', !audioOn);
+  }
+}
+
+// Tell the room whether our camera/mic are currently on.
+function broadcastMediaState() {
+  if (!currentRoom) return;
+  socket.emit('user-media-update', {
+    room: currentRoom,
+    video: isVideoOn,
+    audio: isAudioOn
+  });
+}
+
+// Add video stream to grid
+function addVideoStream(stream, userName, type, userId) {
+  const idKey = type === 'local' ? 'local' : userId;
+  
+  // Remove existing video if any
+  removeVideoStream(idKey);
+  
+  const container = document.createElement('div');
+  container.className = `video-item ${type === 'local' ? 'local-video' : 'remote-video'}`;
+  container.id = `video-${idKey}`;
+  container.dataset.userId = userId;
+  
+  const video = document.createElement('video');
+  video.srcObject = stream;
+  video.autoplay = true;
+  video.playsInline = true;
+  video.muted = (type === 'local');
+  
+  if (type === 'local') {
+    video.style.transform = 'scaleX(-1)'; // Mirror for self-view
+  } else {
+    video.classList.add('remote-video');
+    
+    // Set up audio analysis for remote streams
+    setupAudioAnalysis(video, userId);
+  }
+  
+  video.className = 'w-full h-full object-cover';
+  
+  video.onloadedmetadata = () => {
+    console.log(`✅ Video metadata loaded for ${userName}`);
+    video.play().catch(err => console.error('Play failed:', err));
+  };
+  
+  const label = document.createElement('div');
+  label.className = 'absolute bottom-2 left-2 bg-black bg-opacity-70 text-white px-2 py-1 rounded text-sm';
+  label.textContent = userName + (type === 'local' ? ' (You)' : '');
+  
+  // Camera-off placeholder (hidden unless the participant's video is off)
+  const avatar = document.createElement('div');
+  avatar.className = 'video-off-avatar hidden';
+  avatar.textContent = (userName || '?').trim().charAt(0).toUpperCase() || '?';
+
+  // Status dots: first = video, second = audio
+  const status = document.createElement('div');
+  status.className = 'absolute top-2 right-2 flex gap-1';
+  const videoDot = document.createElement('span');
+  videoDot.className = 'status-video h-3 w-3 rounded-full bg-green-500';
+  const audioDot = document.createElement('span');
+  audioDot.className = 'status-audio h-3 w-3 rounded-full bg-green-500';
+  status.appendChild(videoDot);
+  status.appendChild(audioDot);
+  
+  // Add speaking indicator
+  const speakingIndicator = document.createElement('div');
+  speakingIndicator.className = 'speaking-indicator';
+  
+  // Add audio level indicator
+  const audioLevel = document.createElement('div');
+  audioLevel.className = 'audio-level';
+  
+  container.appendChild(video);
+  container.appendChild(avatar);
+  container.appendChild(label);
+  container.appendChild(status);
+  container.appendChild(speakingIndicator);
+  container.appendChild(audioLevel);
+  videoGrid.appendChild(container);
+  
+  // Remove placeholder if it exists
+  const placeholder = videoGrid.querySelector('.text-center');
+  if (placeholder) placeholder.remove();
+
+  // Apply the current media state (local flags, or the last state we
+  // heard for this remote before their tile existed)
+  const state = type === 'local'
+    ? { video: isVideoOn, audio: isAudioOn }
+    : (mediaStates[userId] || { video: true, audio: true });
+  updateTileMediaState(idKey, state.video !== false, state.audio !== false);
+  
+  // Update layout
+  updateVideoLayout();
+  
+  console.log(`✅ Added ${type} video stream for ${userName}`);
+}
+
+// Remove video stream
+function removeVideoStream(idKey) {
+  const el = document.getElementById(`video-${idKey}`);
+  if (el) el.remove();
+  
+  // Update layout
+  updateVideoLayout();
+}
+
+// Set up audio analysis for remote streams
+function setupAudioAnalysis(videoElement, userId) {
+  // Renegotiation can call this again for the same peer. Stop the old
+  // analyser first so AudioContexts and animation loops don't pile up.
+  if (audioLevels[userId]) {
+    try {
+      audioLevels[userId].active = false;
+      audioLevels[userId].audioContext.close();
+    } catch (e) {}
+    delete audioLevels[userId];
+  }
+
+  const audioContext = new (window.AudioContext || window.webkitAudioContext)();
+  const analyser = audioContext.createAnalyser();
+  const source = audioContext.createMediaStreamSource(videoElement.srcObject);
+  
+  source.connect(analyser);
+  analyser.fftSize = 256;
+  
+  const bufferLength = analyser.frequencyBinCount;
+  const dataArray = new Uint8Array(bufferLength);
+
+  const entry = {
+    audioContext: audioContext,
+    analyser: analyser,
+    dataArray: dataArray,
+    level: 0,
+    active: true
+  };
+  
+  // Store analyser for this user
+  audioLevels[userId] = entry;
+  
+  // Start analyzing audio
+  analyzeAudio(userId, entry);
+}
+
+// Analyze audio levels for a user. The loop is bound to one entry so a
+// replaced analyser can't leave an orphaned second loop running.
+function analyzeAudio(userId, entry) {
+  if (!entry.active || audioLevels[userId] !== entry) return;
+  
+  const { analyser, dataArray } = entry;
+  analyser.getByteFrequencyData(dataArray);
+  
+  // Calculate average volume
+  let sum = 0;
+  for (let i = 0; i < dataArray.length; i++) {
+    sum += dataArray[i];
+  }
+  const average = sum / dataArray.length;
+  
+  // Normalize to 0-1 range
+  const normalizedLevel = Math.min(average / 128, 1);
+  entry.level = normalizedLevel;
+  
+  // Update UI if this user is speaking
+  updateAudioIndicator(userId, normalizedLevel);
+  
+  // Check if this user should be the active speaker
+  if (normalizedLevel > 0.1) {
+    setActiveSpeaker(userId);
+  }
+  
+  // Continue analyzing
+  requestAnimationFrame(() => analyzeAudio(userId, entry));
+}
+
+// Update audio indicator for a user
+function updateAudioIndicator(userId, level) {
+  const videoElement = document.getElementById(`video-${userId === socket.id ? 'local' : userId}`);
+  if (!videoElement) return;
+  
+  const audioLevelBar = videoElement.querySelector('.audio-level');
+  const speakingIndicator = videoElement.querySelector('.speaking-indicator');
+  
+  if (audioLevelBar) {
+    audioLevelBar.style.width = `${level * 100}%`;
+  }
+  
+  // Show speaking indicator if audio level is above threshold
+  if (level > 0.1) {
+    videoElement.classList.add('speaking');
+  } else {
+    videoElement.classList.remove('speaking');
+  }
+}
+
+// Set active speaker
+function setActiveSpeaker(userId) {
+  // Don't change if it's the same speaker
+  if (activeSpeaker === userId) return;
+  
+  // Remove active class from previous speaker
+  if (activeSpeaker) {
+    const prevVideo = document.getElementById(`video-${activeSpeaker === socket.id ? 'local' : activeSpeaker}`);
+    if (prevVideo) {
+      prevVideo.classList.remove('active-speaker');
+    }
+  }
+  
+  // Set new active speaker
+  activeSpeaker = userId;
+  const currentVideo = document.getElementById(`video-${userId === socket.id ? 'local' : userId}`);
+  if (currentVideo) {
+    currentVideo.classList.add('active-speaker');
+  }
+  
+  // Focus and sidebar both follow the active speaker's large slot
+  if (currentLayout !== 'grid') {
+    updateVideoLayout();
+  }
+}
+
+// Update video layout based on current mode. Tiles are never re-parented
+// or reordered in the DOM; the layout is driven entirely by grid classes,
+// so switching modes repeatedly is idempotent and leaves no stale
+// containers or leftover inline styles behind.
+function updateVideoLayout() {
+  const videoItems = Array.from(videoGrid.querySelectorAll('.video-item'));
+  if (videoItems.length === 0) return;
+
+  videoGrid.className = `layout-${currentLayout}`;
+  videoItems.forEach((item) => item.classList.remove('main-tile'));
+
+  if (currentLayout === 'grid' || videoItems.length === 1) return;
+
+  const speakerKey = activeSpeaker === socket.id ? 'local' : activeSpeaker;
+  const mainVideo = (speakerKey && document.getElementById(`video-${speakerKey}`)) || videoItems[0];
+  mainVideo.classList.add('main-tile');
+}
+
+// Layout control handlers
+gridLayoutBtn.addEventListener('click', () => {
+  currentLayout = 'grid';
+  updateLayoutButtons();
+  updateVideoLayout();
+});
+
+focusLayoutBtn.addEventListener('click', () => {
+  currentLayout = 'focus';
+  updateLayoutButtons();
+  updateVideoLayout();
+});
+
+sidebarLayoutBtn.addEventListener('click', () => {
+  currentLayout = 'sidebar';
+  updateLayoutButtons();
+  updateVideoLayout();
+});
+
+function updateLayoutButtons() {
+  // Reset all buttons
+  [gridLayoutBtn, focusLayoutBtn, sidebarLayoutBtn].forEach(btn => {
+    btn.classList.remove('bg-blue-600');
+    btn.classList.add('bg-gray-700');
+  });
+  
+  // Highlight active layout button
+  switch (currentLayout) {
+    case 'grid':
+      gridLayoutBtn.classList.remove('bg-gray-700');
+      gridLayoutBtn.classList.add('bg-blue-600');
+      break;
+    case 'focus':
+      focusLayoutBtn.classList.remove('bg-gray-700');
+      focusLayoutBtn.classList.add('bg-blue-600');
+      break;
+    case 'sidebar':
+      sidebarLayoutBtn.classList.remove('bg-gray-700');
+      sidebarLayoutBtn.classList.add('bg-blue-600');
+      break;
+  }
+}
+
+// Create peer connection
+function createPeerConnection(userId) {
+  console.log(`🔗 Creating peer connection for ${userId}`);
+  
+  const peerConnection = new RTCPeerConnection({
+    iceServers
+  });
+
+  // Add local tracks to the connection
+  if (myStream) {
+    myStream.getTracks().forEach(track => {
+      peerConnection.addTrack(track, myStream);
+    });
+  }
+
+  // Handle incoming tracks
+  peerConnection.ontrack = (event) => {
+    console.log(`📹 Received remote track from ${userId}`, event.streams);
+
+    if (event.streams && event.streams[0]) {
+      const remoteStream = event.streams[0];
+      const idKey = userId;
+
+      // Audio and video tracks fire ontrack separately, but they share
+      // one MediaStream object - the second call sees an identical
+      // stream and does nothing. A renegotiation or peer reconnect can
+      // deliver a *different* stream, though, so rebind the existing
+      // tile to it instead of keeping the dead srcObject (black video).
+      const existing = document.getElementById(`video-${idKey}`);
+      if (existing) {
+        const videoEl = existing.querySelector('video');
+        if (videoEl && videoEl.srcObject !== remoteStream) {
+          videoEl.srcObject = remoteStream;
+          videoEl.play().catch(err => console.error('Play failed:', err));
+          setupAudioAnalysis(videoEl, userId);
+        }
+        return;
+      }
+
+      const displayName = userDisplayNames[userId] || `User ${userId.substring(0, 6)}`;
+      addVideoStream(remoteStream, displayName, 'remote', userId);
+    }
+  };
+
+  // ICE candidate handling
+  peerConnection.onicecandidate = (event) => {
+    if (event.candidate && currentRoom) {
+      socket.emit('ice-candidate', {
+        candidate: event.candidate,
+        to: userId,
+        room: currentRoom
+      });
+    }
+  };
+
+  // Connection state monitoring
+  peerConnection.onconnectionstatechange = () => {
+    console.log(`🔗 Peer ${userId} connection state:`, peerConnection.connectionState);
+  };
+
+  peerConnection.oniceconnectionstatechange = () => {
+    console.log(`❄️ Peer ${userId} ICE state:`, peerConnection.iceConnectionState);
+  };
+
+  return peerConnection;
+}
+
+// Apply any ICE candidates that arrived before the remote description
+// was ready (instead of dropping them, which can leave a connection
+// stuck with no media path).
+async function flushPendingCandidates(userId) {
+  const queued = pendingCandidates[userId];
+  const pc = peers[userId];
+  if (!queued || !queued.length || !pc) return;
+  delete pendingCandidates[userId];
+
+  for (const candidate of queued) {
+    try {
+      await pc.addIceCandidate(new RTCIceCandidate(candidate));
+      console.log('✅ Added queued ICE candidate for', userId);
+    } catch (error) {
+      console.error('Error adding queued ICE candidate:', error);
+    }
+  }
+}
+
+// Create and send offer
+async function createAndSendOffer(userId) {
+  try {
+    console.log(`📤 Creating offer for ${userId}`);
+    
+    const peerConnection = createPeerConnection(userId);
+    peers[userId] = peerConnection;
+
+    const offer = await peerConnection.createOffer();
+    await peerConnection.setLocalDescription(offer);
+
+    socket.emit('offer', {
+      offer: offer,
+      to: userId,
+      room: currentRoom
+    });
+
+    console.log(`✅ Offer sent to ${userId}`);
+  } catch (error) {
+    console.error('Error creating offer:', error);
+  }
+}
+
+// Join room
+joinBtn.addEventListener('click', async () => {
+  const room = roomNameInput.value.trim().toLowerCase();
+  if (!room) {
+    alert('Please enter a room name');
+    return;
+  }
+  
+  // Grab media and the ICE config together so the join isn't delayed
+  // by two sequential round trips.
+  const [mediaReady] = await Promise.all([initMedia(), loadIceServers()]);
+  if (!mediaReady) return;
+  
+  currentRoom = room;
+  updateConnectionStatus('connecting');
+  socket.emit('join-room', room, myDisplayName);
+  
+  joinBtn.disabled = true;
+  roomNameInput.disabled = true;
+  displayNameInput.disabled = true;
+});
+
+// Leave call
+leaveBtn.addEventListener('click', () => {
+  if (currentRoom) {
+    socket.emit('leave-room', currentRoom);
+  }
+  
+  // Close peer connections, stop audio analysers and drop remote tiles
+  resetPeerState();
+  
+  // Stop local stream. Reset the toggles too: getUserMedia always starts
+  // with both tracks enabled, so stale false flags would lie after rejoin.
+  if (myStream) {
+    myStream.getTracks().forEach(track => track.stop());
+  }
+  myStream = null;
+  isVideoOn = true;
+  isAudioOn = true;
+  socketWasDisconnected = false;
+  
+  // Reset UI
+  videoGrid.innerHTML = `
+    <div class="text-center text-gray-500 py-8 col-span-2">
+      <i class="fas fa-video text-4xl mb-4"></i>
+      <p>Join a room to start video calling</p>
+    </div>
+  `;
+  
+  chatMessages.innerHTML = '<div class="text-center text-gray-400 py-4">No messages yet.</div>';
+  
+  // Disable controls
+  [toggleVideoBtn, toggleAudioBtn, leaveBtn, chatInput, sendBtn].forEach(b => {
+    b.disabled = true;
+    if (b !== leaveBtn) {
+      b.classList.remove('bg-green-600');
+      b.classList.add('bg-gray-700');
+    }
+  });
+  
+  // Hide layout controls
+  layoutControls.classList.add('hidden');
+  
+  // Enable join controls
+  joinBtn.disabled = false;
+  roomNameInput.disabled = false;
+  displayNameInput.disabled = false;
+  
+  updateConnectionStatus('disconnected');
+  currentRoom = null;
+});
+
+// Socket event handlers
+socket.on('room-joined', ({ users, room }) => {
+  console.log('👥 Room joined, existing users:', users);
+  updateConnectionStatus('connected');
+  
+  // Create offers for all existing users in the room.
+  // Only the new joiner creates offers (one-directional) to avoid the
+  // race condition where both sides simultaneously create competing
+  // RTCPeerConnections for the same pair and silently drop each other's tracks.
+  if (users && users.length) {
+    users.forEach(user => {
+      if (user.id !== socket.id) {
+        userDisplayNames[user.id] = user.displayName;
+        mediaStates[user.id] = {
+          video: user.video !== false,
+          audio: user.audio !== false
+        };
+        createAndSendOffer(user.id);
+      }
+    });
+  }
+
+  // Announce our camera/mic state. After a reconnect the tracks keep
+  // their previous enabled state, so the server's default (both on)
+  // must be corrected as soon as we're back in the room.
+  broadcastMediaState();
+});
+
+socket.on('user-connected', (userData) => {
+  console.log('👋 New user joined:', userData);
+  userDisplayNames[userData.id] = userData.displayName;
+  mediaStates[userData.id] = {
+    video: userData.video !== false,
+    audio: userData.audio !== false
+  };
+  // Note: we deliberately do NOT create an offer here. The new joiner
+  // (see 'room-joined' handler below) is responsible for sending offers
+  // to everyone already in the room. If both sides created offers at the
+  // same time, two separate RTCPeerConnections would race against each
+  // other and the loser's tracks would silently never arrive - which is
+  // exactly the "sometimes no video" symptom.
+});
+
+socket.on('offer', async (data) => {
+  console.log('📨 Received offer from', data.from);
+  
+  try {
+    // If we already had a connection for this peer (e.g. a reconnect),
+    // close it cleanly first instead of silently overwriting/leaking it.
+    if (peers[data.from]) {
+      peers[data.from].close();
+      delete peers[data.from];
+    }
+
+    const peerConnection = createPeerConnection(data.from);
+    peers[data.from] = peerConnection;
+    
+    await peerConnection.setRemoteDescription(data.offer);
+    await flushPendingCandidates(data.from);
+    const answer = await peerConnection.createAnswer();
+    await peerConnection.setLocalDescription(answer);
+    
+    socket.emit('answer', {
+      answer: answer,
+      to: data.from,
+      room: currentRoom
+    });
+    
+    console.log('📤 Sent answer to', data.from);
+  } catch (error) {
+    console.error('Error handling offer:', error);
+  }
+});
+
+socket.on('answer', async (data) => {
+  console.log('📨 Received answer from', data.from);
+  
+  try {
+    if (peers[data.from]) {
+      await peers[data.from].setRemoteDescription(data.answer);
+      await flushPendingCandidates(data.from);
+      console.log('✅ Set remote description for', data.from);
+    }
+  } catch (error) {
+    console.error('Error handling answer:', error);
+  }
+});
+
+socket.on('ice-candidate', async (data) => {
+  console.log('❄️ Received ICE candidate from', data.from);
+  
+  try {
+    const pc = peers[data.from];
+    if (!pc || !data.candidate) return;
+
+    if (pc.remoteDescription && pc.remoteDescription.type) {
+      await pc.addIceCandidate(new RTCIceCandidate(data.candidate));
+      console.log('✅ Added ICE candidate for', data.from);
+    } else {
+      // Remote description isn't set yet - queue it for flushPendingCandidates()
+      if (!pendingCandidates[data.from]) pendingCandidates[data.from] = [];
+      pendingCandidates[data.from].push(data.candidate);
+      console.log('⏳ Queued early ICE candidate for', data.from);
+    }
+  } catch (error) {
+    console.error('Error adding ICE candidate:', error);
+  }
+});
+
+socket.on('user-disconnected', (userId) => {
+  console.log('❌ User disconnected:', userId);
+  
+  if (peers[userId]) {
+    peers[userId].close();
+    delete peers[userId];
+  }
+  delete pendingCandidates[userId];
+  
+  removeVideoStream(userId);
+  delete userDisplayNames[userId];
+  delete mediaStates[userId];
+  if (audioLevels[userId]) {
+    audioLevels[userId].active = false;
+    audioLevels[userId].audioContext.close().catch(() => {});
+    delete audioLevels[userId];
+  }
+  
+  // If the active speaker left, reset active speaker
+  if (activeSpeaker === userId) {
+    activeSpeaker = null;
+    updateVideoLayout();
+  }
+});
+
+// Chat functionality
+function sendMessage() {
+  const message = chatInput.value.trim();
+  if (!message || !currentRoom) return;
+  
+  addChatMessage(myDisplayName, message, 'outgoing');
+  socket.emit('chat-message', {
+    room: currentRoom,
+    message: message,
+    userName: myDisplayName
+  });
+  
+  chatInput.value = '';
+}
+
+function addChatMessage(user, message, type = 'incoming') {
+  const messageElement = document.createElement('div');
+  messageElement.className = `mb-3 ${type === 'outgoing' ? 'text-right' : ''}`;
+
+  // Build the bubble with textContent instead of innerHTML. Chat text and
+  // display names come from other participants, so injecting them as HTML
+  // would let anyone on the call run script in everyone else's browser.
+  const bubble = document.createElement('div');
+  bubble.className = 'inline-block p-3 rounded-lg max-w-xs ' +
+    (type === 'outgoing' ? 'bg-blue-600 text-white' : 'bg-gray-700 text-white');
+
+  const nameElement = document.createElement('div');
+  nameElement.className = 'text-xs font-semibold mb-1 ' +
+    (type === 'outgoing' ? 'text-blue-200' : 'text-gray-400');
+  nameElement.textContent = user;
+
+  const textElement = document.createElement('div');
+  textElement.className = 'text-sm break-words';
+  textElement.textContent = message;
+
+  bubble.appendChild(nameElement);
+  bubble.appendChild(textElement);
+  messageElement.appendChild(bubble);
+
+  // Remove placeholder if it exists
+  const placeholder = chatMessages.querySelector('.text-center');
+  if (placeholder) placeholder.remove();
+  
+  chatMessages.appendChild(messageElement);
+  chatMessages.scrollTop = chatMessages.scrollHeight;
+}
+
+sendBtn.addEventListener('click', sendMessage);
+chatInput.addEventListener('keypress', (e) => {
+  if (e.key === 'Enter') sendMessage();
+});
+
+socket.on('chat-message', (data) => {
+  addChatMessage(data.userName || `User ${data.userId.substring(0, 6)}`, data.message, 'incoming');
+});
+
+socket.on('user-media-update', (data) => {
+  const videoOn = data.video !== false;
+  const audioOn = data.audio !== false;
+  mediaStates[data.userId] = { video: videoOn, audio: audioOn };
+  updateTileMediaState(data.userId, videoOn, audioOn);
+});
+
+// Media control handlers
+toggleVideoBtn.addEventListener('click', () => {
+  if (!myStream) return;
+  
+  const videoTrack = myStream.getVideoTracks()[0];
+  if (videoTrack) {
+    isVideoOn = !isVideoOn;
+    videoTrack.enabled = isVideoOn;
+    
+    toggleVideoBtn.classList.toggle('bg-green-600', isVideoOn);
+    toggleVideoBtn.classList.toggle('bg-gray-700', !isVideoOn);
+    
+    updateTileMediaState('local', isVideoOn, isAudioOn);
+    broadcastMediaState();
+  }
+});
+
+toggleAudioBtn.addEventListener('click', () => {
+  if (!myStream) return;
+  
+  const audioTrack = myStream.getAudioTracks()[0];
+  if (audioTrack) {
+    isAudioOn = !isAudioOn;
+    audioTrack.enabled = isAudioOn;
+    
+    toggleAudioBtn.classList.toggle('bg-green-600', isAudioOn);
+    toggleAudioBtn.classList.toggle('bg-gray-700', !isAudioOn);
+    
+    updateTileMediaState('local', isVideoOn, isAudioOn);
+    broadcastMediaState();
+  }
+});
+
+// Initialize layout buttons
+updateLayoutButtons();
+
+// Debug info
+setInterval(() => {
+  if (Object.keys(peers).length > 0) {
+    console.log('--- Active Peer Connections ---');
+    Object.entries(peers).forEach(([id, peer]) => {
+      console.log(`Peer ${id}:`, {
+        connectionState: peer.connectionState,
+        iceConnectionState: peer.iceConnectionState
+      });
+    });
+  }
+}, 15000);
+</script>
+</body>
+</html>
